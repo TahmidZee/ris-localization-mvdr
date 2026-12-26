@@ -1,172 +1,74 @@
-# RIS Localization with MVDR (K-free)
+# Near-field source localization with a hybrid MVDR receiver
 
-Deep learning + **MVDR (Minimum Variance Distortionless Response)** K-free localization for RIS (Reconfigurable Intelligent Surface) systems.
+How many transmitters can a receiver locate from just 16 snapshots? This PyTorch project uses a reconfigurable intelligent surface (RIS) to vary the measurements across snapshots. A neural network estimates the spatial covariance, and a minimum variance distortionless response (MVDR) scan finds the directions and ranges of the sources. The receiver can run without knowing the source count.
 
-## Overview
+This is my earlier work on covariance estimation and beamforming. My later [RSSE paper](https://arxiv.org/abs/2612.36076) studies pilot collisions with a different receiver. The code here implements the MVDR approach.
 
-This pipeline implements a hybrid approach combining:
-- **Neural network backbone** for covariance prediction from RIS measurements
-- **MVDR spectral estimation** for K-free multi-source localization
-- **Optional CNN refinement head** (`SpectrumRefiner`) for peak sharpening
+## Try it on a CPU
 
-**Key Features:**
-- ✅ **K-free**: No explicit K estimation needed (uses MVDR peak detection)
-- ✅ **Hybrid covariance**: Blends NN-predicted and sample covariance for robustness
-- ✅ **Two-stage training**: Backbone → optional SpectrumRefiner refinement
-- ✅ **Production-ready**: Complete HPO → training → evaluation pipeline
-
-## Architecture
-
-```
-RIS Measurements (y, H, codes)
-    ↓
-Neural Network Backbone
-    ↓
-Covariance Factors (A_angle, A_range)
-    ↓
-Hybrid Covariance (R_blend = β·R_pred + (1-β)·R_samp)
-    ↓
-MVDR Spectrum Computation
-    ↓
-[Optional] SpectrumRefiner CNN
-    ↓
-Peak Detection (2D NMS)
-    ↓
-Source Locations (φ, θ, r)
-```
-
-## Quick Start
-
-### 1. Install Dependencies
+Run these commands from the repository root. The examples were tested with Python 3.12 and PyTorch 2.6 on Linux. Neither example requires a checkpoint or a GPU.
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m ris_pytorch_pipeline.regression_tests mvdr_lowrank \
+  --device cpu --n 3 --grid_phi 61 --grid_theta 31
 ```
 
-### 2. Generate Data Shards
+The training code computes the MVDR spectrum from low-rank factors. This check compares it with an explicit matrix inverse on the same random covariances. Each trial requires a spectrum correlation of at least 0.995 and a peak within one grid cell. A successful run prints
+
+```text
+✅ mvdr_lowrank_equivalence_test passed (n_trials=3, min_corr=0.995)
+```
+
+This checks the numerical agreement of two implementations. Measuring localization accuracy requires a trained receiver and labeled scenes.
+
+## Generate a small dataset
+
+This example creates 16 synthetic scenes in a separate directory. Choose a fresh output directory to keep existing data intact.
 
 ```bash
 python -m ris_pytorch_pipeline.ris_pipeline pregen-split \
-    --n-train 160000 \
-    --n-val 40000 \
-    --n-test 8000 \
-    --shard 25000 \
-    --out_dir data_shards_M64_L16
+  --n-train 8 --n-val 4 --n-test 4 --shard 4 --seed 42 --out_dir example_data
+python - <<'PY'
+import numpy as np
+
+with np.load("example_data/train/shard_000.npz") as data:
+    for key in ("y", "H", "codes", "R_samp"):
+        print(key, data[key].shape)
+PY
 ```
 
-### 3. Run HPO (Stage 1)
+Expect two training shards, one validation shard and one test shard. Each contains four scenes. The last axis stores real and imaginary parts.
+
+| Key | Shape in this example | Contents |
+| --- | --- | --- |
+| `y` | (4, 16, 16, 2) | Received samples by snapshot and base-station antenna |
+| `H` | (4, 16, 16, 2) | Channel features for the network |
+| `codes` | (4, 16, 144, 2) | RIS phase codes by snapshot and surface element |
+| `R_samp` | (4, 144, 144, 2) | Sample covariance in the RIS element domain |
+
+## How the receiver works
+
+1. **Estimate the covariance.** The [network](ris_pytorch_pipeline/model.py) predicts low-rank factors for angle and range. The [inference code](ris_pytorch_pipeline/infer.py) constructs a covariance matrix and can blend it with the sample covariance.
+2. **Scan direction and range.** The [MVDR implementation](ris_pytorch_pipeline/music_gpu.py) evaluates near-field steering vectors at several ranges. It keeps the strongest response at each azimuth and elevation.
+3. **Locate the sources.** Peaks in the spectrum determine the detections. An optional learned refiner can adjust the spectrum. If the refiner is missing or fails its checks, the default receiver falls back to the MVDR peaks.
+
+For inference, call `hybrid_estimate_final(model, sample)` with a trained model and one scene. Supply `y`, `H` and `codes` without the batch dimension. Complex arrays are also accepted under `y_cplx`, `H_cplx` and `codes_cplx`. The function returns three lists in matching order, with azimuth and elevation in radians and range in meters.
+
+## Running larger experiments
+
+[System defaults](ris_pytorch_pipeline/configs.py) use 16 base-station antennas, a 12 × 12 RIS and 16 snapshots. The simulated region spans ±60° in azimuth, ±30° in elevation and 0.5–10 m in range. The raw MVDR scan uses 361 azimuth samples and 181 elevation samples. The CPU check above uses a smaller grid for speed.
+
+The [experiment CLI](ris_pytorch_pipeline/ris_pipeline.py) separates data generation, hyperparameter search, backbone training, optional refiner training and evaluation. Inspect the arguments before starting a full run. The default split contains 208,000 scenes, and training with `--use_shards` reads from `data_shards_M64_L16` by default.
 
 ```bash
-python -m ris_pytorch_pipeline.ris_pipeline hpo \
-    --trials 50 \
-    --hpo-epochs 20 \
-    --space wide \
-    --early-stop-patience 6
+python -m ris_pytorch_pipeline.ris_pipeline pregen-split --help
+python -m ris_pytorch_pipeline.ris_pipeline hpo --help
+python -m ris_pytorch_pipeline.ris_pipeline train --help
+python -m ris_pytorch_pipeline.ris_pipeline train-refiner --help
+python -m ris_pytorch_pipeline.ris_pipeline suite --help
 ```
 
-### 4. Train Backbone (Stage 2)
-
-```bash
-python -m ris_pytorch_pipeline.ris_pipeline train \
-    --epochs 50 \
-    --n_train 160000 \
-    --n_val 40000 \
-    --use_shards \
-    --from_hpo results_final_L16_12x12/hpo/best.json
-```
-
-### 5. Train Refiner (Optional, Stage 3)
-
-```bash
-python -m ris_pytorch_pipeline.ris_pipeline train-refiner \
-    --backbone_ckpt results_final_L16_12x12/checkpoints/best.pt \
-    --epochs 10 \
-    --n_train 160000 \
-    --n_val 40000 \
-    --use_shards \
-    --lam_heatmap 0.1
-```
-
-### 6. Evaluate
-
-```bash
-python -m ris_pytorch_pipeline.ris_pipeline suite --tag final_eval
-```
-
-## Documentation
-
-- **[PRODUCTION_COMMAND_SEQUENCE.md](PRODUCTION_COMMAND_SEQUENCE.md)**: Complete production workflow with exact commands
-- **[TWO_STAGE_HPO_GUIDE.md](TWO_STAGE_HPO_GUIDE.md)**: Two-stage HPO strategy guide
-- **[IMPLEMENTATION_CHANGELOG.md](IMPLEMENTATION_CHANGELOG.md)**: Detailed changelog of all changes
-
-## Project Structure
-
-```
-ris_pytorch_pipeline/
-├── model.py              # HybridModel + SpectrumRefiner
-├── loss.py               # UltimateHybridLoss (covariance, angle, range, heatmap)
-├── train.py              # Trainer class (backbone + refiner stages)
-├── infer.py              # Inference pipeline (MVDR + optional refiner)
-├── eval_angles.py        # Evaluation metrics (MVDR localization)
-├── music_gpu.py          # MVDR/MUSIC GPU implementations
-├── configs.py            # System and model configurations
-├── hpo.py                # Hyperparameter optimization
-├── dataset.py            # Data loading and shard management
-└── ris_pipeline.py       # CLI entry point
-```
-
-## Key Configuration
-
-Main configuration in `ris_pytorch_pipeline/configs.py`:
-
-```python
-# System geometry
-M = 16              # BS antennas
-N_H, N_V = 12, 12   # RIS elements (12×12 UPA)
-L = 16              # Temporal snapshots
-
-# MVDR inference
-MVDR_GRID_PHI = 181
-MVDR_GRID_THETA = 361
-MVDR_THRESH_DB = -10.0
-HYBRID_COV_BETA = 0.5
-
-# SpectrumRefiner (optional)
-USE_SPECTRUM_REFINER_IN_INFER = False
-REFINER_PEAK_THRESH = 0.5
-REFINER_NMS_MIN_SEP = 3.0
-```
-
-## Results Directory
-
-```
-results_final_L16_12x12/
-├── checkpoints/
-│   ├── best.pt          # Best model checkpoint
-│   └── swa.pt           # SWA checkpoint (if enabled)
-├── hpo/
-│   ├── best.json        # Best HPO config
-│   └── hpo.db           # Optuna study database
-└── logs/
-    └── train_*.log      # Training logs
-```
-
-## Citation
-
-If you use this code, please cite:
-
-```bibtex
-@article{ris_mvdr_localization,
-  title={K-free RIS Localization using MVDR Spectral Estimation},
-  author={...},
-  year={2025}
-}
-```
-
-## License
-
-[Add your license here]
-
-## Contact
-
-[Add your contact information here]
+Pass a trained backbone via `--backbone_ckpt` when training the refiner. For a short evaluation after training, use `suite --limit 1` to limit each sweep. The separate `bench` command accepts `--tag` for naming its output CSV.
